@@ -43,7 +43,9 @@ func scanRows(rows *sql.Rows, dest any, meta *metadata.ModelMeta) error {
 		if err := rows.Scan(targets...); err != nil {
 			return err
 		}
-		finish()
+		if err := finish(); err != nil {
+			return err
+		}
 
 		// Record exists+baseline before appending (the value path copies).
 		markPersisted(elemPtr.Interface(), meta, structVal)
@@ -82,7 +84,9 @@ func scanOne(rows *sql.Rows, dest any, meta *metadata.ModelMeta) error {
 	if err := rows.Scan(targets...); err != nil {
 		return err
 	}
-	finish()
+	if err := finish(); err != nil {
+		return err
+	}
 	markPersisted(dest, meta, dv.Elem())
 	return rows.Err()
 }
@@ -92,12 +96,13 @@ func scanOne(rows *sql.Rows, dest any, meta *metadata.ModelMeta) error {
 // into a fresh pointer-to-field-type (**T) so a SQL NULL is tolerated: it leaves
 // the holder nil and the field keeps its zero value, while non-NULL values use
 // database/sql's native typed conversion. Unmapped columns are discarded.
-func scanInto(structVal reflect.Value, cols []string, meta *metadata.ModelMeta) (targets []any, finish func()) {
+func scanInto(structVal reflect.Value, cols []string, meta *metadata.ModelMeta) (targets []any, finish func() error) {
 	type binding struct {
 		holder reflect.Value // the *T inside the **T target
 		field  reflect.Value
 	}
 	type castBinding struct {
+		column string
 		raw    reflect.Value // *any target (holds the driver value)
 		field  reflect.Value
 		caster Caster
@@ -140,7 +145,7 @@ func scanInto(structVal reflect.Value, cols []string, meta *metadata.ModelMeta) 
 			if caster, ok := casterFor(cm.Cast); ok {
 				raw := reflect.New(anyType) // *any
 				targets[i] = raw.Interface()
-				castBinds = append(castBinds, castBinding{raw: raw, field: field, caster: caster})
+				castBinds = append(castBinds, castBinding{column: col, raw: raw, field: field, caster: caster})
 				continue
 			}
 		}
@@ -150,7 +155,7 @@ func scanInto(structVal reflect.Value, cols []string, meta *metadata.ModelMeta) 
 		binds = append(binds, binding{holder: holderPtr.Elem(), field: field})
 	}
 
-	finish = func() {
+	finish = func() error {
 		for _, b := range binds {
 			if !b.holder.IsNil() {
 				b.field.Set(b.holder.Elem())
@@ -161,11 +166,14 @@ func scanInto(structVal reflect.Value, cols []string, meta *metadata.ModelMeta) 
 			if raw == nil { // SQL NULL -> leave the zero value
 				continue
 			}
-			_ = cb.caster.Decode(raw, cb.field)
+			if err := cb.caster.Decode(raw, cb.field); err != nil {
+				return fmt.Errorf("playsql: column %q: %w", cb.column, err)
+			}
 		}
 		for _, eb := range extraBinds {
 			base.playSetExtra(eb.name, eb.raw.Elem().Interface())
 		}
+		return nil
 	}
 	return targets, finish
 }

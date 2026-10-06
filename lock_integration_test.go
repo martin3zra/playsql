@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/martin3zra/playsql"
 )
@@ -96,6 +97,45 @@ func runLockSuite(t *testing.T, db *playsql.DB, dialect string) {
 		})
 		if err != nil {
 			t.Fatalf("locked Count rejected by %s: %v", dialect, err)
+		}
+	})
+
+	// A second transaction must skip the row the first one holds instead of
+	// waiting for it. The timeout turns a wrongly blocking lock into a failure
+	// rather than a hang.
+	t.Run("skip_locked_skips_held_rows", func(t *testing.T) {
+		held := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- db.Tx(ctx, func(tx *playsql.Tx) error {
+				var p itPerson
+				if err := tx.Model(&itPerson{}).WhereEq("id", seed.ID).LockForUpdate().First(ctx, &p); err != nil {
+					close(held)
+					return err
+				}
+				close(held)
+				<-release
+				return nil
+			})
+		}()
+		<-held
+
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var people []itPerson
+		err := db.Tx(wctx, func(tx *playsql.Tx) error {
+			return tx.Model(&itPerson{}).WhereEq("id", seed.ID).LockForUpdate().SkipLocked().Get(wctx, &people)
+		})
+		close(release)
+		if herr := <-done; herr != nil {
+			t.Fatalf("holder tx on %s: %v", dialect, herr)
+		}
+		if err != nil {
+			t.Fatalf("SKIP LOCKED on %s: %v", dialect, err)
+		}
+		if len(people) != 0 {
+			t.Fatalf("%s returned the locked row; want it skipped", dialect)
 		}
 	})
 

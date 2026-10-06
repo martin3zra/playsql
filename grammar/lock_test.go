@@ -53,6 +53,41 @@ func TestCompileSelect_LockPerDialect(t *testing.T) {
 	}
 }
 
+func TestCompileSelect_SkipLockedPerDialect(t *testing.T) {
+	tests := []struct {
+		name string
+		g    Grammar
+		mode LockMode
+		want string
+	}{
+		{"postgres update", Postgres{}, LockUpdate,
+			`SELECT "id" FROM "users" WHERE "id" = $1 FOR UPDATE SKIP LOCKED`},
+		{"postgres shared", Postgres{}, LockShared,
+			`SELECT "id" FROM "users" WHERE "id" = $1 FOR SHARE SKIP LOCKED`},
+		{"mysql update", MySQL{}, LockUpdate,
+			"SELECT `id` FROM `users` WHERE `id` = ? FOR UPDATE SKIP LOCKED"},
+		// LOCK IN SHARE MODE takes no SKIP LOCKED; MySQL 8's FOR SHARE does.
+		{"mysql shared", MySQL{}, LockShared,
+			"SELECT `id` FROM `users` WHERE `id` = ? FOR SHARE SKIP LOCKED"},
+		{"sqlite", SQLite{}, LockUpdate,
+			`SELECT "id" FROM "users" WHERE "id" = ?`},
+		// READPAST is refused alongside HOLDLOCK, so it replaces it.
+		{"mssql update", MSSQL{}, LockUpdate,
+			`SELECT [id] FROM [users] WITH (ROWLOCK, UPDLOCK, READPAST) WHERE [id] = @p1`},
+		{"mssql shared", MSSQL{}, LockShared,
+			`SELECT [id] FROM [users] WITH (ROWLOCK, READPAST) WHERE [id] = @p1`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			q := lockQuery(tc.mode)
+			q.SkipLocked = true
+			if sql, _ := tc.g.CompileSelect(q); sql != tc.want {
+				t.Errorf("sql mismatch:\n got: %s\nwant: %s", sql, tc.want)
+			}
+		})
+	}
+}
+
 // The lock keyword must follow LIMIT/OFFSET, not precede it.
 func TestCompileSelect_LockFollowsLimit(t *testing.T) {
 	q := lockQuery(LockUpdate)

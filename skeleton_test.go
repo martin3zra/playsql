@@ -2,6 +2,7 @@ package playsql_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/martin3zra/playsql"
@@ -72,5 +73,30 @@ func TestGetAll(t *testing.T) {
 	}
 	if len(users) != 3 {
 		t.Fatalf("want 3 users, got %d", len(users))
+	}
+}
+
+func TestIsUniqueViolation_SQLite(t *testing.T) {
+	db := setup(t)
+	ctx := context.Background()
+	if _, err := db.Exec(ctx, `CREATE UNIQUE INDEX users_name_uq ON users (name)`); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Insert(ctx, &User{Name: "Jane", Age: 1})
+	if !playsql.IsUniqueViolation(err) {
+		t.Fatalf("duplicate name: IsUniqueViolation(%v) = false", err)
+	}
+	if !playsql.IsUniqueViolation(fmt.Errorf("wrapped: %w", err)) {
+		t.Fatal("wrapped duplicate not recognized")
+	}
+	err = db.Insert(ctx, &User{ID: 1, Name: "Other"})
+	if !playsql.IsUniqueViolation(err) {
+		t.Fatalf("duplicate primary key: IsUniqueViolation(%v) = false", err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO nope VALUES (1)`); playsql.IsUniqueViolation(err) {
+		t.Fatalf("other error reported as unique violation: %v", err)
+	}
+	if playsql.IsUniqueViolation(nil) {
+		t.Fatal("nil reported as unique violation")
 	}
 }

@@ -122,8 +122,8 @@ func (s *session) loadAggregate(ctx context.Context, dest any, fn, relation, col
 	}
 
 	queryFn := fn
-	aggCol := column
-	if fn == "COUNT" || fn == "EXISTS" {
+	aggCol := spec.column
+	if fn == "EXISTS" || (fn == "COUNT" && !spec.distinct) {
 		queryFn = "COUNT"
 		aggCol = ""
 	}
@@ -133,6 +133,7 @@ func (s *session) loadAggregate(ctx context.Context, dest any, fn, relation, col
 		KeyColumn: groupCol,
 		Func:      queryFn,
 		Column:    aggCol,
+		Distinct:  spec.distinct && aggCol != "",
 		Wheres:    wheres,
 	})
 
@@ -214,11 +215,12 @@ func setNumericField(field reflect.Value, val any) {
 	}
 }
 
-// keyStr normalizes a key value for cross-driver map lookup ([]byte text columns
-// become their string form; everything else uses its default formatting).
+// keyStr normalizes a key value for cross-driver map lookup, via relKey; a nil
+// key becomes "".
 func keyStr(v any) string {
-	if b, ok := v.([]byte); ok {
-		return string(b)
+	k, ok := relKey(v)
+	if !ok {
+		return ""
 	}
-	return fmt.Sprint(v)
+	return fmt.Sprint(k)
 }

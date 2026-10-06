@@ -53,3 +53,19 @@ func TestOrderByBeforeLimitAcrossDialects(t *testing.T) {
 		t.Errorf("dialects diverged: %s vs %s", lite, pg)
 	}
 }
+
+func TestCompileSelect_OrderByRaw(t *testing.T) {
+	q := CompiledQuery{
+		Table:   "users",
+		Columns: []string{"id"},
+		Orders: []OrderClause{
+			{Column: "pinned", Direction: "DESC"},
+			{Raw: "lower(name) ASC"},
+			{Column: "id", Direction: "ASC"},
+		},
+	}
+	want := `SELECT "id" FROM "users" ORDER BY "pinned" DESC, lower(name) ASC, "id" ASC`
+	if sql, _ := (Postgres{}).CompileSelect(q); sql != want {
+		t.Errorf("sql mismatch:\n got: %s\nwant: %s", sql, want)
+	}
+}

@@ -320,6 +320,7 @@ func TestIntegration(t *testing.T) {
 			runMorphSuite(t, db)
 			runPivotSuite(t, db)
 			runLockSuite(t, db, drv.dialect)
+			runFeaturesSuite(t, db)
 		})
 	}
 }

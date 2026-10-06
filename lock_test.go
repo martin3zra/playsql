@@ -93,3 +93,32 @@ func TestLockForUpdate_CountStripsLock(t *testing.T) {
 		t.Fatalf("tx: %v", err)
 	}
 }
+
+func TestSkipLocked_OutsideTxFails(t *testing.T) {
+	db := setup(t)
+
+	var users []User
+	err := db.Model(&User{}).SkipLocked().Get(context.Background(), &users)
+	if !errors.Is(err, playsql.ErrLockOutsideTx) {
+		t.Fatalf("want ErrLockOutsideTx, got %v", err)
+	}
+}
+
+// SkipLocked alone implies LockForUpdate; SQLite drops both, so the query runs.
+func TestSkipLocked_InsideTxRuns(t *testing.T) {
+	db := setup(t)
+
+	err := db.Tx(context.Background(), func(tx *playsql.Tx) error {
+		u, err := playsql.Query[User](tx).OrderBy("id", playsql.Asc).SkipLocked().First(context.Background())
+		if err != nil {
+			return err
+		}
+		if u.ID != 1 {
+			t.Errorf("first unlocked row = %d, want 1", u.ID)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("tx: %v", err)
+	}
+}

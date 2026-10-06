@@ -84,6 +84,7 @@ type CompiledQuery struct {
 	Limit      int      // 0 => no LIMIT
 	Offset     int      // 0 => no OFFSET
 	Lock       LockMode // LockNone => no pessimistic lock
+	SkipLocked bool     // with Lock: skip rows another transaction holds locked
 }
 
 // LockMode selects the pessimistic row lock applied to a SELECT. SQLite has no
@@ -113,18 +114,23 @@ type SubSelectColumn struct {
 type AggregateSelect struct {
 	Func   string // COUNT | SUM | AVG | MIN | MAX | EXISTS
 	Column string // aggregated column (qualified); "" => COUNT(*); ignored for EXISTS
-	Table  string
-	On     []WhereClause
-	Wheres []WhereClause
-	Alias  string
+	// Distinct aggregates only distinct values of Column: COUNT(DISTINCT col).
+	Distinct bool
+	Table    string
+	On       []WhereClause
+	Wheres   []WhereClause
+	Alias    string
 }
 
 // OrderClause is one ORDER BY term. Direction is "ASC" or "DESC". When Sub is
-// set the term is a correlated subquery — "ORDER BY (<Sub>) <Direction>".
+// set the term is a correlated subquery — "ORDER BY (<Sub>) <Direction>". When
+// Raw is set the term is emitted verbatim (direction included) and the other
+// fields are ignored.
 type OrderClause struct {
 	Column    string
 	Direction string
 	Sub       *CompiledQuery
+	Raw       string
 }
 
 // DeleteStmt describes a DELETE.
@@ -194,6 +200,30 @@ type Grammar interface {
 	JSONExtract(column, path string) string
 }
 
+// MaxBindParams is the most bind parameters one statement may carry on g's
+// dialect: 65535 on PostgreSQL and MySQL (16-bit counters), 32766 on SQLite
+// (SQLITE_MAX_VARIABLE_NUMBER since 3.32) and 2100 on SQL Server — less one,
+// as the server counts its own.
+func MaxBindParams(g Grammar) int {
+	switch g.(type) {
+	case MSSQL:
+		return 2099
+	case SQLite:
+		return 32766
+	default:
+		return 65535
+	}
+}
+
+// MaxInsertRows is the most rows one INSERT … VALUES may list on g's dialect,
+// or 0 for no limit beyond MaxBindParams. SQL Server caps a VALUES list at 1000.
+func MaxInsertRows(g Grammar) int {
+	if _, ok := g.(MSSQL); ok {
+		return 1000
+	}
+	return 0
+}
+
 // For returns the grammar for a driver name, or nil if unsupported.
 func For(driver string) Grammar {
 	switch driver {
@@ -251,7 +281,7 @@ func selectBody(g Grammar, sb *strings.Builder, q CompiledQuery, n *int) (args [
 
 	sb.WriteString(" FROM ")
 	sb.WriteString(g.Wrap(q.Table))
-	sb.WriteString(lockHint(g, q.Lock))
+	sb.WriteString(lockHint(g, q.Lock, q.SkipLocked))
 
 	if len(q.Wheres) > 0 {
 		clause, wargs := compileWheres(g, q.Wheres, n)
@@ -265,6 +295,10 @@ func selectBody(g Grammar, sb *strings.Builder, q CompiledQuery, n *int) (args [
 		for i, o := range q.Orders {
 			if i > 0 {
 				sb.WriteString(", ")
+			}
+			if o.Raw != "" {
+				sb.WriteString(o.Raw)
+				continue
 			}
 			if o.Sub != nil {
 				sb.WriteByte('(')
@@ -321,15 +355,22 @@ func writeLimit(g Grammar, sb *strings.Builder, q CompiledQuery, hasOrder bool) 
 // lockHint returns the SQL Server table hint for a lock mode, including the
 // leading space ("" for every other dialect, or for LockNone). SQL Server has no
 // FOR UPDATE; the lock rides on the FROM clause instead. HOLDLOCK holds it to
-// the end of the transaction, matching the other dialects' semantics.
-func lockHint(g Grammar, m LockMode) string {
+// the end of the transaction, matching the other dialects' semantics. Skipping
+// locked rows is READPAST, which SQL Server refuses alongside HOLDLOCK
+// (serializable); UPDLOCK alone still holds the update lock to the end of the
+// transaction.
+func lockHint(g Grammar, m LockMode, skipLocked bool) string {
 	if _, ok := g.(MSSQL); !ok {
 		return ""
 	}
-	switch m {
-	case LockUpdate:
+	switch {
+	case m == LockUpdate && skipLocked:
+		return " WITH (ROWLOCK, UPDLOCK, READPAST)"
+	case m == LockShared && skipLocked:
+		return " WITH (ROWLOCK, READPAST)"
+	case m == LockUpdate:
 		return " WITH (ROWLOCK, UPDLOCK, HOLDLOCK)"
-	case LockShared:
+	case m == LockShared:
 		return " WITH (ROWLOCK, HOLDLOCK)"
 	}
 	return ""
@@ -339,7 +380,7 @@ func lockHint(g Grammar, m LockMode) string {
 // Only MySQL and Postgres use this position: SQLite has no row locks, and SQL
 // Server has already emitted its hint via lockHint. Callers must not invoke this
 // for a nested SELECT — a lock is only meaningful on the outermost query.
-func writeLock(g Grammar, sb *strings.Builder, m LockMode) {
+func writeLock(g Grammar, sb *strings.Builder, m LockMode, skipLocked bool) {
 	if m == LockNone {
 		return
 	}
@@ -351,11 +392,19 @@ func writeLock(g Grammar, sb *strings.Builder, m LockMode) {
 			sb.WriteString(" FOR SHARE")
 		}
 	case MySQL:
-		if m == LockUpdate {
+		switch {
+		case m == LockUpdate:
 			sb.WriteString(" FOR UPDATE")
-		} else {
+		case skipLocked:
+			sb.WriteString(" FOR SHARE") // LOCK IN SHARE MODE takes no SKIP LOCKED
+		default:
 			sb.WriteString(" LOCK IN SHARE MODE")
 		}
+	default:
+		return
+	}
+	if skipLocked {
+		sb.WriteString(" SKIP LOCKED")
 	}
 }
 
@@ -366,7 +415,7 @@ func compileSelect(g Grammar, q CompiledQuery) (string, []any) {
 	n := 0
 	args, hasOrder := selectBody(g, &sb, q, &n)
 	writeLimit(g, &sb, q, hasOrder)
-	writeLock(g, &sb, q.Lock)
+	writeLock(g, &sb, q.Lock, q.SkipLocked)
 	return sb.String(), args
 }
 
@@ -757,7 +806,24 @@ type GroupedAggregate struct {
 	KeyColumn string // grouped/selected key (the join column on the related side)
 	Func      string // COUNT | SUM | AVG | MIN | MAX
 	Column    string // aggregated column; "" => FN(*)
+	Distinct  bool   // FN(DISTINCT column)
 	Wheres    []WhereClause
+}
+
+// writeAggCall writes "FN(*)", "FN(col)" or "FN(DISTINCT col)".
+func writeAggCall(g Grammar, sb *strings.Builder, fn, column string, distinct bool) {
+	sb.WriteString(fn)
+	sb.WriteByte('(')
+	switch {
+	case column == "":
+		sb.WriteByte('*')
+	case distinct:
+		sb.WriteString("DISTINCT ")
+		sb.WriteString(g.Wrap(column))
+	default:
+		sb.WriteString(g.Wrap(column))
+	}
+	sb.WriteByte(')')
 }
 
 // CompileGroupedAggregate builds
@@ -768,14 +834,8 @@ func CompileGroupedAggregate(g Grammar, q GroupedAggregate) (string, []any) {
 	sb.WriteString("SELECT ")
 	sb.WriteString(g.Wrap(q.KeyColumn))
 	sb.WriteString(", ")
-	sb.WriteString(q.Func)
-	sb.WriteByte('(')
-	if q.Column == "" {
-		sb.WriteByte('*')
-	} else {
-		sb.WriteString(g.Wrap(q.Column))
-	}
-	sb.WriteString(") AS ")
+	writeAggCall(g, &sb, q.Func, q.Column, q.Distinct)
+	sb.WriteString(" AS ")
 	sb.WriteString(g.Wrap("agg"))
 	sb.WriteString(" FROM ")
 	sb.WriteString(g.Wrap(q.Table))
@@ -806,14 +866,7 @@ func compileAggregate(g Grammar, sb *strings.Builder, a AggregateSelect, n *int)
 		sb.WriteString(") THEN 1 ELSE 0 END")
 	} else {
 		sb.WriteString("(SELECT ")
-		sb.WriteString(a.Func)
-		sb.WriteByte('(')
-		if a.Column == "" {
-			sb.WriteByte('*')
-		} else {
-			sb.WriteString(g.Wrap(a.Column))
-		}
-		sb.WriteByte(')')
+		writeAggCall(g, sb, a.Func, a.Column, a.Distinct)
 		sb.WriteString(" FROM ")
 		sb.WriteString(g.Wrap(a.Table))
 		args = writeAggWhere(g, sb, a.On, a.Wheres, n)

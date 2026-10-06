@@ -112,6 +112,13 @@ func (t *TypedBuilder[T]) SharedLock() *TypedBuilder[T] {
 	return t
 }
 
+// SkipLocked skips rows another transaction holds locked; see
+// Builder.SkipLocked.
+func (t *TypedBuilder[T]) SkipLocked() *TypedBuilder[T] {
+	t.b.SkipLocked()
+	return t
+}
+
 func (t *TypedBuilder[T]) OrWhere(column, op string, value any) *TypedBuilder[T] {
 	t.b.OrWhere(column, op, value)
 	return t
@@ -258,6 +265,16 @@ func (t *TypedBuilder[T]) WhereNotNull(column string) *TypedBuilder[T] {
 	return t
 }
 
+func (t *TypedBuilder[T]) OrWhereNull(column string) *TypedBuilder[T] {
+	t.b.OrWhereNull(column)
+	return t
+}
+
+func (t *TypedBuilder[T]) OrWhereNotNull(column string) *TypedBuilder[T] {
+	t.b.OrWhereNotNull(column)
+	return t
+}
+
 func (t *TypedBuilder[T]) WhereBetween(column string, low, high any) *TypedBuilder[T] {
 	t.b.WhereBetween(column, low, high)
 	return t
@@ -282,6 +299,12 @@ func (t *TypedBuilder[T]) Select(columns ...string) *TypedBuilder[T] {
 
 func (t *TypedBuilder[T]) OrderBy(column string, dir Direction) *TypedBuilder[T] {
 	t.b.OrderBy(column, dir)
+	return t
+}
+
+// OrderByRaw adds a verbatim, bind-free ORDER BY term (see Builder.OrderByRaw).
+func (t *TypedBuilder[T]) OrderByRaw(sql string) *TypedBuilder[T] {
+	t.b.OrderByRaw(sql)
 	return t
 }
 
@@ -331,6 +354,21 @@ func (t *TypedBuilder[T]) Find(ctx context.Context, id any) (T, error) {
 // Count returns the number of matching rows.
 func (t *TypedBuilder[T]) Count(ctx context.Context) (int64, error) {
 	return t.b.Count(ctx)
+}
+
+// Sum returns the sum of column over the matching rows (see Builder.Sum).
+func (t *TypedBuilder[T]) Sum(ctx context.Context, column string) (float64, error) {
+	return t.b.Sum(ctx, column)
+}
+
+// SumRaw sums a verbatim, bind-free SQL expression (see Builder.SumRaw).
+func (t *TypedBuilder[T]) SumRaw(ctx context.Context, expr string) (float64, error) {
+	return t.b.SumRaw(ctx, expr)
+}
+
+// Avg returns the average of column over the matching rows (see Builder.Avg).
+func (t *TypedBuilder[T]) Avg(ctx context.Context, column string) (float64, error) {
+	return t.b.Avg(ctx, column)
 }
 
 // GetPtr returns all matching rows as a collection of *T.

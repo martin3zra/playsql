@@ -2,6 +2,7 @@ package playsql
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"reflect"
 	"strings"
@@ -46,6 +47,7 @@ type Builder struct {
 	limit       int
 	offset      int
 	lock        grammar.LockMode
+	skipLocked  bool
 	trashed     trashedMode
 	scopes      []Scope
 	inScope     bool   // routes add() into scopeWheres while a scope applies
@@ -445,6 +447,16 @@ func (b *Builder) WhereNotNull(column string) *Builder {
 	return b.add(grammar.WhereClause{Kind: grammar.WhereNotNull, Boolean: "AND", Column: column})
 }
 
+// OrWhereNull is WhereNull joined with OR.
+func (b *Builder) OrWhereNull(column string) *Builder {
+	return b.add(grammar.WhereClause{Kind: grammar.WhereNull, Boolean: "OR", Column: column})
+}
+
+// OrWhereNotNull is WhereNotNull joined with OR.
+func (b *Builder) OrWhereNotNull(column string) *Builder {
+	return b.add(grammar.WhereClause{Kind: grammar.WhereNotNull, Boolean: "OR", Column: column})
+}
+
 // WhereBetween matches column within [low, high] inclusive.
 func (b *Builder) WhereBetween(column string, low, high any) *Builder {
 	return b.add(grammar.WhereClause{Kind: grammar.WhereBetween, Boolean: "AND", Column: column, Values: []any{low, high}})
@@ -628,6 +640,16 @@ func (b *Builder) OrderBy(column string, dir Direction) *Builder {
 	return b
 }
 
+// OrderByRaw adds a verbatim ORDER BY term, direction included — for sort keys
+// the builder cannot model, e.g. OrderByRaw("lower(name) ASC") or
+// OrderByRaw("COALESCE(updated_at, created_at) DESC"). Like WhereRaw it carries
+// no bind parameters and is emitted as-is: never interpolate untrusted input.
+// Write portable SQL if the query must run on several dialects.
+func (b *Builder) OrderByRaw(sql string) *Builder {
+	b.orders = append(b.orders, grammar.OrderClause{Raw: sql})
+	return b
+}
+
 // Limit caps the number of rows returned (0 = no limit).
 func (b *Builder) Limit(n int) *Builder { b.limit = n; return b }
 
@@ -655,6 +677,25 @@ func (b *Builder) LockForUpdate() *Builder { return b.setLock(grammar.LockUpdate
 // SharedLock takes a shared lock on the selected rows, blocking writers while
 // still allowing other readers to take a shared lock.
 func (b *Builder) SharedLock() *Builder { return b.setLock(grammar.LockShared) }
+
+// SkipLocked makes the lock skip rows another transaction already holds rather
+// than wait for them — the building block of a work queue where concurrent
+// workers each claim a different row:
+//
+//	tx.Model(&Job{}).WhereEq("status", "queued").OrderBy("id", playsql.Asc).
+//		LockForUpdate().SkipLocked().First(ctx, &job)
+//
+// Without a lock mode it implies LockForUpdate. Emitted as SKIP LOCKED on
+// PostgreSQL and MySQL 8+, and as the READPAST hint on SQL Server (which then
+// holds the row with UPDLOCK instead of HOLDLOCK). SQLite has no row locks and
+// ignores it.
+func (b *Builder) SkipLocked() *Builder {
+	if b.lock == grammar.LockNone {
+		b.setLock(grammar.LockUpdate)
+	}
+	b.skipLocked = true
+	return b
+}
 
 func (b *Builder) setLock(m grammar.LockMode) *Builder {
 	if !b.sess.inTx {
@@ -718,7 +759,8 @@ func (b *Builder) WithCTEQuery(name string, sub *Builder) *Builder {
 type aggSpec struct {
 	relation string
 	fn       string // COUNT | SUM | AVG | MIN | MAX | EXISTS
-	column   string // related column for SUM/AVG/MIN/MAX
+	column   string // related column for SUM/AVG/MIN/MAX, or COUNT with distinct
+	distinct bool   // aggregate distinct values only
 	alias    string // explicit alias; "" => default naming
 	where    func(*Builder)
 }
@@ -731,6 +773,14 @@ func As(alias string) AggOption { return func(s *aggSpec) { s.alias = alias } }
 
 // Constrain adds predicates to an aggregate's related subquery.
 func Constrain(fn func(*Builder)) AggOption { return func(s *aggSpec) { s.where = fn } }
+
+// Distinct aggregates only the distinct values of a related column, e.g.
+// WithCount("Orders", Distinct("customer_id"), As("customers")) counts the
+// distinct customers instead of the orders. With SUM/AVG/MIN/MAX it replaces
+// the aggregated column. EXISTS ignores it.
+func Distinct(column string) AggOption {
+	return func(s *aggSpec) { s.distinct, s.column = true, column }
+}
 
 // WithCount adds a count of the relation as {relation}_count.
 func (b *Builder) WithCount(relation string, opts ...AggOption) *Builder {
@@ -798,8 +848,9 @@ func (b *Builder) buildAggregate(s aggSpec) (grammar.AggregateSelect, error) {
 	if sel.Alias == "" {
 		sel.Alias = defaultAggAlias(s)
 	}
-	if s.fn != "COUNT" && s.fn != "EXISTS" {
+	if (s.fn != "COUNT" && s.fn != "EXISTS") || (s.fn == "COUNT" && s.distinct) {
 		sel.Column = relatedMeta.Table + "." + s.column
+		sel.Distinct = s.distinct
 	}
 	if relatedMeta.SoftDeletes {
 		sel.Wheres = append(sel.Wheres, grammar.WhereClause{
@@ -950,6 +1001,7 @@ func (b *Builder) compiled() grammar.CompiledQuery {
 		Limit:      b.limit,
 		Offset:     b.offset,
 		Lock:       b.lock,
+		SkipLocked: b.skipLocked,
 	}
 }
 
@@ -1016,26 +1068,66 @@ func (b *Builder) Find(ctx context.Context, dest, id any) error {
 	return b.WhereEq(b.meta.PrimaryKey, id).First(ctx, dest)
 }
 
-// Count returns the number of matching rows, ignoring any limit/offset.
+// Count returns the number of matching rows, ignoring any order, limit/offset.
 func (b *Builder) Count(ctx context.Context) (int64, error) {
-	if b.err != nil {
-		return 0, b.err
-	}
-	if err := b.applyScopes(ctx); err != nil {
-		return 0, err
-	}
-
-	q := b.compiled()
-	q.Aggregate = "COUNT(*)"
-	q.Limit, q.Offset = 0, 0
-	q.Lock = grammar.LockNone // Postgres rejects FOR UPDATE with an aggregate
-	sqlStr, args := b.sess.grammar.CompileSelect(q)
-
 	var count int64
-	if err := b.sess.run.QueryRowContext(ctx, sqlStr, args...).Scan(&count); err != nil {
+	if err := b.scanAggregate(ctx, "COUNT(*)", &count); err != nil {
 		return 0, err
 	}
 	return count, nil
+}
+
+// Sum returns the sum of column over the matching rows, or 0 when none match.
+// The result is a float64 because drivers return SUM as an integer, a decimal
+// or a numeric string depending on the column and dialect.
+func (b *Builder) Sum(ctx context.Context, column string) (float64, error) {
+	return b.floatAggregate(ctx, "SUM("+b.sess.grammar.Wrap(column)+")")
+}
+
+// SumRaw sums a verbatim SQL expression over the matching rows (0 when none
+// match), for totals the column form cannot express:
+//
+//	db.Model(&Usage{}).WhereEq("account_id", id).SumRaw(ctx, "input_tokens + output_tokens / 10")
+//
+// Like WhereRaw the expression carries no bind parameters and is emitted
+// as-is: never interpolate untrusted input into it.
+func (b *Builder) SumRaw(ctx context.Context, expr string) (float64, error) {
+	return b.floatAggregate(ctx, "SUM("+expr+")")
+}
+
+// Avg returns the average of column over the matching rows, or 0 when none
+// match.
+func (b *Builder) Avg(ctx context.Context, column string) (float64, error) {
+	return b.floatAggregate(ctx, "AVG("+b.sess.grammar.Wrap(column)+")")
+}
+
+func (b *Builder) floatAggregate(ctx context.Context, agg string) (float64, error) {
+	var v sql.NullFloat64
+	if err := b.scanAggregate(ctx, agg, &v); err != nil {
+		return 0, err
+	}
+	return v.Float64, nil
+}
+
+// scanAggregate runs the builder's query with agg as the only select column
+// and scans the single result into dest. Ordering, paging and locks are
+// dropped: they do not change an aggregate over the whole set, and Postgres and
+// SQL Server reject ORDER BY or FOR UPDATE beside one.
+func (b *Builder) scanAggregate(ctx context.Context, agg string, dest any) error {
+	if b.err != nil {
+		return b.err
+	}
+	if err := b.applyScopes(ctx); err != nil {
+		return err
+	}
+
+	q := b.compiled()
+	q.Aggregate = agg
+	q.Orders = nil
+	q.Limit, q.Offset = 0, 0
+	q.Lock, q.SkipLocked = grammar.LockNone, false
+	sqlStr, args := b.sess.grammar.CompileSelect(q)
+	return b.sess.run.QueryRowContext(ctx, sqlStr, args...).Scan(dest)
 }
 
 // Delete removes all matching rows and returns the number affected. For a

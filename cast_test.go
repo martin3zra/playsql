@@ -2,6 +2,7 @@ package playsql_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/martin3zra/playsql"
@@ -131,5 +132,42 @@ func TestJSONCast_Update(t *testing.T) {
 	}
 	if len(got.Tags) != 3 {
 		t.Fatalf("json update failed: %+v", got.Tags)
+	}
+}
+
+// Nil slices and maps are written as SQL NULL, not the JSON literal null.
+func TestJSONCast_NilWritesNull(t *testing.T) {
+	db := setupProfiles(t)
+	ctx := context.Background()
+
+	p := &Profile{Name: "Nil", Prefs: Prefs{Theme: "x"}}
+	if err := db.Insert(ctx, p); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	n, err := db.Model(&Profile{}).WhereEq("id", p.ID).WhereNull("tags").WhereNull("extra").Count(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("nil tags/extra stored as NULL: count = %d, %v", n, err)
+	}
+	var got Profile
+	if err := db.Model(&Profile{}).Find(ctx, &got, p.ID); err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if got.Tags != nil || got.Extra != nil {
+		t.Fatalf("NULL should read back as nil: %+v", got)
+	}
+}
+
+// A stored value that doesn't decode fails the query instead of leaving a
+// silently zero field.
+func TestJSONCast_DecodeErrorSurfaces(t *testing.T) {
+	db := setupProfiles(t)
+	ctx := context.Background()
+	if _, err := db.Exec(ctx, `INSERT INTO profiles (id, name, prefs) VALUES (1, 'Bad', '{not json')`); err != nil {
+		t.Fatal(err)
+	}
+	var got Profile
+	err := db.Model(&Profile{}).Find(ctx, &got, 1)
+	if err == nil || !strings.Contains(err.Error(), `column "prefs"`) {
+		t.Fatalf("want a decode error naming prefs, got %v", err)
 	}
 }

@@ -124,9 +124,11 @@ func (b *Builder) UpdateReturning(ctx context.Context, data map[string]any, dest
 	return rows.Err()
 }
 
-// InsertMany bulk-inserts multiple rows in a single statement and returns the
-// number inserted. The column set is the sorted union of fillable keys across
-// all rows; a row missing a column inserts NULL for it. Timestamps are stamped.
+// InsertMany bulk-inserts multiple rows and returns the number inserted. The
+// column set is the sorted union of fillable keys across all rows; a row
+// missing a column inserts NULL for it. Timestamps are stamped. Rows go in as
+// few statements as the dialect's bind-parameter limit allows (see
+// writeChunked); wrap the call in a transaction when they must land together.
 func (b *Builder) InsertMany(ctx context.Context, rows []map[string]any) (int64, error) {
 	if b.err != nil {
 		return 0, b.err
@@ -141,25 +143,52 @@ func (b *Builder) InsertMany(ctx context.Context, rows []map[string]any) (int64,
 	}
 	vals := b.rowValues(rows, cols, stamp, time.Now())
 
-	sqlStr, _ := b.sess.grammar.CompileInsert(grammar.InsertStmt{
-		Table:        b.meta.Table,
-		Columns:      cols,
-		Rows:         len(rows),
-		Incrementing: b.meta.Incrementing,
+	return b.writeChunked(ctx, len(rows), len(cols), grammar.MaxInsertRows(b.sess.grammar), vals, func(n int) string {
+		sqlStr, _ := b.sess.grammar.CompileInsert(grammar.InsertStmt{
+			Table:        b.meta.Table,
+			Columns:      cols,
+			Rows:         n,
+			Incrementing: b.meta.Incrementing,
+		})
+		return sqlStr
 	})
+}
 
-	res, err := b.sess.run.ExecContext(ctx, sqlStr, vals...)
-	if err != nil {
-		return 0, err
+// writeChunked executes a multi-row write of total rows (cols values each, laid
+// out row by row in vals) in as few statements as the dialect's bind-parameter
+// limit — and maxRows, when non-zero — allows, compiling each with compile(n)
+// for its row count. It returns the summed rows affected. The statements are
+// not atomic on their own: run inside a transaction when that matters.
+func (b *Builder) writeChunked(ctx context.Context, total, cols, maxRows int, vals []any, compile func(n int) string) (int64, error) {
+	per := grammar.MaxBindParams(b.sess.grammar) / cols
+	if maxRows > 0 && per > maxRows {
+		per = maxRows
 	}
-	return res.RowsAffected()
+	if per < 1 {
+		per = 1
+	}
+	var affected int64
+	for start := 0; start < total; start += per {
+		n := min(per, total-start)
+		res, err := b.sess.run.ExecContext(ctx, compile(n), vals[start*cols:(start+n)*cols]...)
+		if err != nil {
+			return affected, err
+		}
+		a, err := res.RowsAffected()
+		if err != nil {
+			return affected, err
+		}
+		affected += a
+	}
+	return affected, nil
 }
 
 // Upsert inserts rows, and on a conflict over conflictColumns updates
 // updateColumns (DO UPDATE SET col = EXCLUDED.col). If updateColumns is nil it
 // defaults to every inserted column except the conflict columns and created_at;
 // an explicit empty slice means DO NOTHING on conflict. Keys are filtered by
-// fillable/guarded; created_at/updated_at are stamped.
+// fillable/guarded; created_at/updated_at are stamped. Large batches are split
+// like InsertMany's; wrap the call in a transaction when they must land together.
 func (b *Builder) Upsert(ctx context.Context, rows []map[string]any, conflictColumns, updateColumns []string) (int64, error) {
 	if b.err != nil {
 		return 0, b.err
@@ -186,19 +215,15 @@ func (b *Builder) Upsert(ctx context.Context, rows []map[string]any, conflictCol
 		}
 	}
 
-	sqlStr := b.sess.grammar.CompileUpsert(grammar.UpsertStmt{
-		Table:           b.meta.Table,
-		Columns:         cols,
-		Rows:            len(rows),
-		ConflictColumns: conflictColumns,
-		UpdateColumns:   updateColumns,
+	return b.writeChunked(ctx, len(rows), len(cols), 0, vals, func(n int) string {
+		return b.sess.grammar.CompileUpsert(grammar.UpsertStmt{
+			Table:           b.meta.Table,
+			Columns:         cols,
+			Rows:            n,
+			ConflictColumns: conflictColumns,
+			UpdateColumns:   updateColumns,
+		})
 	})
-
-	res, err := b.sess.run.ExecContext(ctx, sqlStr, vals...)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
 }
 
 // unionColumns returns the sorted union of fillable columns across rows, plus

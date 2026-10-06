@@ -40,7 +40,9 @@ func casterFor(name string) (Caster, bool) {
 	return c, ok
 }
 
-// jsonCaster is the built-in "json" cast: marshals/unmarshals the field.
+// jsonCaster is the built-in "json" cast: marshals/unmarshals the field. A nil
+// pointer, map, slice or interface is written as SQL NULL, and NULL reads back
+// as the zero value; a value that fails to decode fails the query.
 type jsonCaster struct{}
 
 func (jsonCaster) Decode(raw any, dest reflect.Value) error {
@@ -60,6 +62,9 @@ func (jsonCaster) Decode(raw any, dest reflect.Value) error {
 }
 
 func (jsonCaster) Encode(field any) (any, error) {
+	if isNilValue(field) {
+		return nil, nil // SQL NULL, not the JSON literal null
+	}
 	b, err := json.Marshal(field)
 	if err != nil {
 		return nil, fmt.Errorf("playsql: json cast: %w", err)
@@ -68,4 +73,18 @@ func (jsonCaster) Encode(field any) (any, error) {
 	// PostgreSQL json/jsonb column rejects. A string coerces cleanly across all
 	// dialects and is identical text.
 	return string(b), nil
+}
+
+// isNilValue reports a nil interface, or a nil pointer, map, slice or interface
+// inside one.
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
+		return rv.IsNil()
+	}
+	return false
 }

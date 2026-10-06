@@ -227,3 +227,74 @@ func toF(v any) float64 {
 		return -1
 	}
 }
+
+// Distinct counts distinct related values: hello's comments carry votes 2 and
+// 3, plus a duplicate 3 added here — three comments, two distinct vote values.
+func TestWithCount_Distinct(t *testing.T) {
+	db, ids := setupAgg(t)
+	ctx := context.Background()
+	if err := db.Insert(ctx, &aComment{PostID: ids["hello"], Votes: 3}); err != nil {
+		t.Fatal(err)
+	}
+
+	var posts []aPost
+	if err := db.Model(&aPost{}).WithCount("Comments").
+		WithCount("Comments", playsql.Distinct("votes"), playsql.As("distinct_votes")).
+		Get(ctx, &posts); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	hello := byTitle(posts)["hello"]
+	if hello.CommentsCount != 3 {
+		t.Fatalf("comments_count = %d, want 3", hello.CommentsCount)
+	}
+	if n, ok := hello.Aggregate("distinct_votes"); !ok || toInt(n) != 2 {
+		t.Fatalf("distinct_votes = %v (%v), want 2", n, ok)
+	}
+
+	if err := db.LoadCount(ctx, &posts, "Comments", playsql.Distinct("votes"), playsql.As("distinct_votes")); err != nil {
+		t.Fatalf("load count: %v", err)
+	}
+	hello = byTitle(posts)["hello"]
+	if n, _ := hello.Aggregate("distinct_votes"); toInt(n) != 2 {
+		t.Fatalf("deferred distinct_votes = %v, want 2", n)
+	}
+}
+
+func TestSumAvgTerminals(t *testing.T) {
+	db, ids := setupAgg(t)
+	ctx := context.Background()
+
+	sum, err := db.Model(&aComment{}).WhereEq("post_id", ids["hello"]).OrderBy("id", playsql.Desc).Sum(ctx, "votes")
+	if err != nil || sum != 5 {
+		t.Fatalf("Sum = %v, %v; want 5", sum, err)
+	}
+	raw, err := playsql.Query[aComment](db).SumRaw(ctx, "votes * 10 + 1")
+	if err != nil || raw != 52 {
+		t.Fatalf("SumRaw = %v, %v; want 52", raw, err)
+	}
+	avg, err := playsql.Query[aComment](db).Avg(ctx, "votes")
+	if err != nil || avg != 2.5 {
+		t.Fatalf("Avg = %v, %v; want 2.5", avg, err)
+	}
+	empty, err := db.Model(&aComment{}).WhereEq("post_id", ids["empty"]).Sum(ctx, "votes")
+	if err != nil || empty != 0 {
+		t.Fatalf("Sum over no rows = %v, %v; want 0", empty, err)
+	}
+	// Ordering and paging don't apply to an aggregate.
+	n, err := db.Model(&aComment{}).OrderBy("votes", playsql.Desc).Limit(1).Count(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("ordered Count = %d, %v; want 2", n, err)
+	}
+}
+
+func toInt(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return -1
+}

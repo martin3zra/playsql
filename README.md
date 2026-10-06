@@ -117,13 +117,33 @@ Predicates (all bound, never interpolated):
 .WhereEq("status", "active").OrWhere("status", "=", "trial")
 .WhereIn("id", 1, 2, 3)            // or WhereIn("id", []int64{1,2,3})
 .WhereNull("deleted_at").WhereNotNull("verified_at")
+.OrWhereNull("ends_at").OrWhereNotNull("trial_until")
 .WhereBetween("age", 18, 65)
 .WhereGroup(func(q *playsql.Builder) { q.WhereEq("a", 1).OrWhere("b", "=", 2) })
 .WhereJSON("prefs", "theme", "=", "dark")   // JSON column path
 ```
 
 Shaping + terminals: `Select`, `OrderBy`, `Limit`/`Offset` (`Take`/`Skip`),
-`Get`, `First`, `Find(id)`, `Count`, `Paginate`.
+`Get`, `First`, `Find(id)`, `Count`, `Sum`, `Avg`, `Paginate`.
+
+`OrderByRaw` adds a verbatim sort term, direction included, for keys the
+column form can't express. Like `WhereRaw` it is **bind-free** and emitted
+as-is (never interpolate untrusted input); keep it portable if the query runs
+on several dialects:
+
+```go
+q.OrderBy("pinned", playsql.Desc).OrderByRaw("LOWER(name) ASC")
+q.OrderByRaw("COALESCE(updated_at, created_at) DESC")
+```
+
+`Sum` and `Avg` return a `float64` (drivers disagree on the type of a SUM) and
+0 when nothing matches; `SumRaw` totals a bind-free expression. Like `Count`
+they ignore ordering, paging and locks:
+
+```go
+total, err := db.Model(&Order{}).WhereEq("customer_id", id).Sum(ctx, "amount")
+weighted, err := db.Model(&Usage{}).SumRaw(ctx, "input_tokens + output_tokens / 10")
+```
 
 ```go
 // offset pagination — typed: TypedPage[User]{ Items, Total, Page, PerPage, LastPage }
@@ -467,6 +487,21 @@ db.Model(&User{}).InsertMany(ctx, []data)        // bulk
 db.Model(&User{}).Upsert(ctx, rows, conflictCols, updateCols)
 ```
 
+`InsertMany` and `Upsert` split a large batch into as few statements as the
+dialect allows (65535 bind parameters on PostgreSQL/MySQL, 32766 on SQLite,
+2100 parameters and 1000 rows on SQL Server). The statements are not atomic on
+their own: run the call inside `db.Tx` when the rows must land together.
+
+`IsUniqueViolation` recognizes a unique or primary-key violation from any
+supported driver (it inspects the drivers' error types without importing
+them), so duplicate checks stay portable:
+
+```go
+if err := db.Insert(ctx, &user); playsql.IsUniqueViolation(err) {
+    return errEmailTaken
+}
+```
+
 `UpdateReturning` updates and returns the affected rows, via `RETURNING`
 (PostgreSQL, SQLite) or `OUTPUT INSERTED` (SQL Server). MySQL has no equivalent
 and returns an error.
@@ -565,6 +600,10 @@ db.Model(&Blog{}).WithConstraint("Comments", func(q *playsql.Builder) {
     q.WhereEq("approved", true)
 }).Get(ctx, &blogs)                                                  // constrained
 ```
+
+Keys match by value whatever Go type each side declares: a nullable `*int64`
+or `sql.NullInt64` foreign key loads its `int64` owner, an `int` key matches an
+`int64` one, and a `NULL` key loads nothing.
 
 Kinds: `hasOne`, `hasMany`, `belongsTo`, `belongsToMany` (with `withPivot`),
 `hasOneThrough`, `hasManyThrough`, `morphOne`, `morphMany`. Keys follow Eloquent
@@ -730,7 +769,10 @@ Pull a per-parent aggregate over a relation as an extra column, without loading
 the related rows — `WithCount`, `WithSum`, `WithAvg`, `WithMin`, `WithMax`,
 `WithExists` (each a correlated subquery, no JOIN). The default column name is
 `{relation}_{func}[_{column}]` (`comments_count`, `comments_sum_votes`,
-`comments_exists`); override with `As`, constrain with `Constrain`.
+`comments_exists`); override with `As`, constrain with `Constrain`, and
+aggregate only distinct values with `Distinct` — `WithCount("Orders",
+playsql.Distinct("customer_id"), playsql.As("customers"))` counts distinct
+customers rather than orders.
 
 ```go
 playsql.Query[Post](db).
@@ -856,8 +898,9 @@ a scope can't be escaped by an `OR`.
 
 ## Casts
 
-`play:"cast=json"` (de)serializes struct/slice/map columns. Register custom
-casts:
+`play:"cast=json"` (de)serializes struct/slice/map columns. A nil pointer,
+slice or map is written as SQL `NULL`, `NULL` reads back as the zero value, and
+a stored value that doesn't decode fails the query. Register custom casts:
 
 ```go
 playsql.RegisterCaster("csv", csvCaster{}) // implements Decode/Encode
@@ -922,6 +965,28 @@ The emitted SQL is dialect-specific:
 | MySQL | `FOR UPDATE` | `LOCK IN SHARE MODE` |
 | SQL Server | `WITH (ROWLOCK, UPDLOCK, HOLDLOCK)` | `WITH (ROWLOCK, HOLDLOCK)` |
 | SQLite | *(no row locks — clause dropped)* | *(dropped)* |
+
+`SkipLocked` skips rows another transaction holds instead of waiting for them,
+so concurrent workers each claim a different row of a queue (alone it implies
+`LockForUpdate`):
+
+```go
+err := db.Tx(ctx, func(tx *playsql.Tx) error {
+    var job Job
+    err := tx.Model(&Job{}).WhereEq("status", "queued").OrderBy("id", playsql.Asc).
+        SkipLocked().First(ctx, &job)
+    if err != nil {
+        return err // playsql.ErrNotFound: nothing left to claim
+    }
+    _, err = tx.Model(&Job{}).WhereEq("id", job.ID).Update(ctx, map[string]any{"status": "running"})
+    return err
+})
+```
+
+It is `SKIP LOCKED` on PostgreSQL and MySQL 8+ (whose shared form becomes `FOR
+SHARE SKIP LOCKED`), and `READPAST` on SQL Server, which replaces `HOLDLOCK`
+there (the two can't be combined; `UPDLOCK` still holds the row to the end of
+the transaction). SQLite ignores it.
 
 SQLite has no row-level locking, so the clause is omitted; a transaction there
 still serializes writers. `Count` strips the lock (Postgres rejects `FOR UPDATE`

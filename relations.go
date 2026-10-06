@@ -2,7 +2,9 @@ package playsql
 
 import (
 	"context"
+	"database/sql/driver"
 	"fmt"
+	"math"
 	"reflect"
 
 	"github.com/martin3zra/playsql/grammar"
@@ -95,12 +97,14 @@ func (b *Builder) loadRelation(ctx context.Context, parents []reflect.Value, par
 		groups := map[any][]reflect.Value{}
 		for j := 0; j < children.Len(); j++ {
 			c := children.Index(j)
-			k := c.Field(childFKIdx).Interface()
-			groups[k] = append(groups[k], c)
+			if k, ok := relKey(c.Field(childFKIdx).Interface()); ok {
+				groups[k] = append(groups[k], c)
+			}
 		}
 
 		for _, p := range parents {
-			matches := groups[p.Field(parentKeyIdx).Interface()]
+			k, _ := relKey(p.Field(parentKeyIdx).Interface())
+			matches := groups[k]
 			assignChildren(p.Field(rel.FieldIndex), matches, rel.Kind)
 		}
 
@@ -123,11 +127,17 @@ func (b *Builder) loadRelation(ctx context.Context, parents []reflect.Value, par
 		index := map[any]reflect.Value{}
 		for j := 0; j < owners.Len(); j++ {
 			o := owners.Index(j)
-			index[o.Field(ownerKeyIdx).Interface()] = o
+			if k, ok := relKey(o.Field(ownerKeyIdx).Interface()); ok {
+				index[k] = o
+			}
 		}
 
 		for _, p := range parents {
-			if o, ok := index[p.Field(childFKIdx).Interface()]; ok {
+			k, ok := relKey(p.Field(childFKIdx).Interface())
+			if !ok {
+				continue
+			}
+			if o, ok := index[k]; ok {
 				assignOne(p.Field(rel.FieldIndex), o)
 			}
 		}
@@ -157,8 +167,9 @@ func (b *Builder) loadRelation(ctx context.Context, parents []reflect.Value, par
 		groups := map[any][]reflect.Value{}
 		for j := 0; j < children.Len(); j++ {
 			c := children.Index(j)
-			k := c.Field(childIDIdx).Interface()
-			groups[k] = append(groups[k], c)
+			if k, ok := relKey(c.Field(childIDIdx).Interface()); ok {
+				groups[k] = append(groups[k], c)
+			}
 		}
 
 		kind := metadata.HasMany
@@ -166,7 +177,8 @@ func (b *Builder) loadRelation(ctx context.Context, parents []reflect.Value, par
 			kind = metadata.HasOne
 		}
 		for _, p := range parents {
-			matches := groups[p.Field(parentKeyIdx).Interface()]
+			k, _ := relKey(p.Field(parentKeyIdx).Interface())
+			matches := groups[k]
 			assignChildren(p.Field(rel.FieldIndex), matches, kind)
 		}
 
@@ -251,10 +263,16 @@ func (b *Builder) loadMorphTo(ctx context.Context, holders []reflect.Value, hold
 		index := map[any]reflect.Value{}
 		for j := 0; j < owners.Len(); j++ {
 			o := owners.Index(j)
-			index[o.Field(pkIdx).Interface()] = o
+			if k, ok := relKey(o.Field(pkIdx).Interface()); ok {
+				index[k] = o
+			}
 		}
 		for _, h := range group {
-			if o, ok := index[h.Field(idIdx).Interface()]; ok {
+			k, ok := relKey(h.Field(idIdx).Interface())
+			if !ok {
+				continue
+			}
+			if o, ok := index[k]; ok {
 				field := h.Field(rel.FieldIndex)
 				if field.CanSet() {
 					field.Set(o.Addr()) // assign *Owner into the interface field
@@ -309,7 +327,8 @@ func (b *Builder) loadThrough(ctx context.Context, parents []reflect.Value, pare
 	groups := map[any][]reflect.Value{}
 	for j := 0; j < far.Len(); j++ {
 		f := far.Index(j)
-		if pkey, ok := throughMap[f.Field(farSecondIdx).Interface()]; ok {
+		k, _ := relKey(f.Field(farSecondIdx).Interface())
+		if pkey, ok := throughMap[k]; ok {
 			groups[pkey] = append(groups[pkey], f)
 		}
 	}
@@ -319,7 +338,8 @@ func (b *Builder) loadThrough(ctx context.Context, parents []reflect.Value, pare
 		kind = metadata.HasOne
 	}
 	for _, p := range parents {
-		matches := groups[p.Field(parentLocalIdx).Interface()]
+		k, _ := relKey(p.Field(parentLocalIdx).Interface())
+		matches := groups[k]
 		assignChildren(p.Field(rel.FieldIndex), matches, kind)
 	}
 
@@ -374,7 +394,9 @@ func (b *Builder) loadPivotRelation(ctx context.Context, parents []reflect.Value
 	relIndex := map[any]reflect.Value{}
 	for j := 0; j < related.Len(); j++ {
 		r := related.Index(j)
-		relIndex[r.Field(relatedKeyIdx).Interface()] = r
+		if k, ok := relKey(r.Field(relatedKeyIdx).Interface()); ok {
+			relIndex[k] = r
+		}
 	}
 
 	withPivot := len(rel.PivotColumns) > 0 && relatedMeta.PivotFieldIndex >= 0
@@ -396,7 +418,8 @@ func (b *Builder) loadPivotRelation(ctx context.Context, parents []reflect.Value
 		groups[pr.parent] = append(groups[pr.parent], r)
 	}
 	for _, p := range parents {
-		matches := groups[p.Field(parentKeyIdx).Interface()]
+		k, _ := relKey(p.Field(parentKeyIdx).Interface())
+		matches := groups[k]
 		assignChildren(p.Field(rel.FieldIndex), matches, metadata.HasMany)
 	}
 
@@ -440,7 +463,9 @@ func (b *Builder) queryPivot(ctx context.Context, table, fpk, rpk string, pivotC
 			return nil, err
 		}
 
-		pair := pivotPair{parent: cells[0], related: cells[1]}
+		parent, _ := relKey(cells[0])
+		related, _ := relKey(cells[1])
+		pair := pivotPair{parent: parent, related: related}
 		if len(pivotCols) > 0 {
 			pair.data = make(map[string]any, len(pivotCols))
 			for i, c := range pivotCols {
@@ -533,13 +558,57 @@ func collectParents(dest any) ([]reflect.Value, error) {
 	}
 }
 
-// distinctKeys collects the unique values of a column across parents.
+// relKey normalizes a key value so parents and related rows match whatever Go
+// type each side declares: pointers are dereferenced, driver.Valuers (sql.Null*)
+// unwrapped, every integer kind becomes int64 and []byte becomes string. A nil
+// or NULL key reports false: it matches nothing and is never queried. Without
+// this a *int64 foreign key never equals an int64 primary key, nor an int key
+// an int64 one.
+func relKey(v any) (any, bool) {
+	if dv, ok := v.(driver.Valuer); ok {
+		val, err := dv.Value()
+		if err != nil {
+			return nil, false
+		}
+		v = val
+	}
+	rv := reflect.ValueOf(v)
+	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
+		if rv.IsNil() {
+			return nil, false
+		}
+		rv = rv.Elem()
+		if dv, ok := rv.Interface().(driver.Valuer); ok {
+			return relKey(dv)
+		}
+	}
+	if !rv.IsValid() {
+		return nil, false
+	}
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int(), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		if u := rv.Uint(); u <= math.MaxInt64 {
+			return int64(u), true
+		}
+	case reflect.String:
+		return rv.String(), true
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return string(rv.Bytes()), true
+		}
+	}
+	return rv.Interface(), true
+}
+
+// distinctKeys collects the unique, non-nil keys of a column across parents.
 func distinctKeys(parents []reflect.Value, fieldIdx int) []any {
 	seen := map[any]bool{}
 	out := make([]any, 0, len(parents))
 	for _, p := range parents {
-		k := p.Field(fieldIdx).Interface()
-		if !seen[k] {
+		k, ok := relKey(p.Field(fieldIdx).Interface())
+		if ok && !seen[k] {
 			seen[k] = true
 			out = append(out, k)
 		}
