@@ -52,6 +52,21 @@ defer db.Close()
 
 Pool settings: `MaxOpenConns`, `MaxIdleConns`, `ConnMaxLifetime`.
 
+### SQLite: PRAGMAs and write locking
+
+SQLite settings such as `foreign_keys` and `journal_mode` are **per connection**, and the pool opens several. Put
+them in the DSN (modernc.org/sqlite accepts `_pragma` repeated, and `_txlock`) so every pooled connection gets them:
+
+```go
+db, err := playsql.Open(playsql.Config{
+    Driver: playsql.SQLite,
+    Source: "app.db?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate",
+})
+```
+
+`busy_timeout` makes a second writer wait instead of failing with `SQLITE_BUSY`, and `_txlock=immediate` takes the
+write lock when a transaction begins, so the wait happens up front rather than at the first write inside it.
+
 ### Wrapping an existing connection
 
 When another layer already owns the connection — a shared `*sql.DB`, or a

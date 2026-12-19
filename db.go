@@ -223,6 +223,7 @@ func OpenDSN(driver, dsn string) (*DB, error) {
 	}
 
 	if err := conn.PingContext(context.Background()); err != nil {
+		_ = conn.Close() // do not leak the pool when the first ping fails
 		return nil, fmt.Errorf("playsql: ping: %w", err)
 	}
 
